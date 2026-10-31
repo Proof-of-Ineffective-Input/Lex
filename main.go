@@ -18,8 +18,8 @@ import (
 const defaultFetchLimit = 2000
 
 type SearchArgs struct {
-	Query      string `json:"query" jsonschema:"Natural-language query describing what you want to find. Works for both keyword sequences and full sentences."`
-	MaxResults int    `json:"max_results,omitempty" jsonschema:"Number of results to return. Clamped to [5, 50]. default 10"`
+	Query      string `json:"query" jsonschema:"Natural language search query. Describe the ideal page rather than listing keywords — e.g. 'blog post comparing React and Vue rendering performance' instead of 'React vs Vue'."`
+	MaxResults int    `json:"max_results,omitempty" jsonschema:"Number of search results to return (default: 10). Clamped to [5, 50]."`
 }
 
 // CharArg 接受 JSON 数字或字符串，统一解析为字符串。
@@ -46,9 +46,9 @@ func (c *CharArg) UnmarshalJSON(data []byte) error {
 // FetchArgs 单 URL 入参。多 URL 并行由模型自身的并行工具调用承担，
 // 避免 array 型 schema 触发 Gemini function_declarations 校验失败。
 type FetchArgs struct {
-	URL   string  `json:"url" jsonschema:"Target URL to fetch."`
-	Char  CharArg `json:"char,omitempty" jsonschema:"Character budget as a number, clamped to [2000, 64000] and rounded to nearest 1000. Defaults to 2000 when omitted."`
-	Query string  `json:"query,omitempty" jsonschema:"Optional semantic focus. When provided, fetched content is re-ranked to keep the parts most relevant to this query, preserving structure and order."`
+	URL        string  `json:"url" jsonschema:"URL to read."`
+	Char       CharArg `json:"char,omitempty" jsonschema:"Characters to return in this single window (default: 2000). Clamped to [2000, 64000] and rounded to nearest 1000. It bounds one response only, never the total length of the page."`
+	StartIndex int     `json:"start_index,omitempty" jsonschema:"0-based character offset into the full page content (default: 0). Pass the next_start_index from a previous response to continue reading a long page."`
 }
 
 type searchResult struct {
@@ -68,14 +68,14 @@ type toolSpec struct {
 var tools = []toolSpec{
 	{
 		name: "web_search",
-		desc: "Search the web and return relevant results with embedded page highlights, not just snippets.",
+		desc: "Search the web and get relevant pages with their main content already extracted, not just snippets.\n\nBest for: current information, news, facts, people, companies, or answering questions on any topic.\nReturns: title, URL, snippet, and BM25-selected highlights taken from the actual page body.\n\nQuery tips:\n- describe the ideal page, not keywords. \"blog post comparing React and Vue performance\" not \"React vs Vue\".\n- if the highlights are still insufficient, follow up with web_fetch on the best URLs.",
 		reg: func(s *mcp.Server, name, desc string) {
 			mcp.AddTool[SearchArgs, any](s, &mcp.Tool{Name: name, Description: desc}, searchHandler)
 		},
 	},
 	{
 		name: "web_fetch",
-		desc: "Fetch a URL as Markdown, with optional semantic re-ranking against a query. Supports Office documents and YouTube transcripts. Call this tool multiple times in parallel to fetch several URLs at once.",
+		desc: "Read a webpage's full content as clean Markdown. Use after web_search when highlights are insufficient, or to read any URL the user shares.\n\nBest for: extracting full content from known URLs. Call this tool multiple times in parallel to read several URLs at once.\nReturns: url, title, total_length, and content. Long pages come back in parts — when the response has next_start_index, call again with that value as start_index to keep reading until it disappears.\n\nNotes:\n- char bounds a single response only; it never limits how much of the page you can read in total.\n- Supports Office documents (PDF, DOCX, XLSX, PPTX) and YouTube transcripts.",
 		reg: func(s *mcp.Server, name, desc string) {
 			mcp.AddTool[FetchArgs, any](s, &mcp.Tool{Name: name, Description: desc}, fetchHandler)
 		},
@@ -90,7 +90,7 @@ func main() {
 		httpapi.Start()
 	}
 
-	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.9.0"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.10.0"}, nil)
 
 	for _, t := range tools {
 		t.reg(s, t.name, t.desc)
@@ -155,6 +155,67 @@ func parseChar(s string) (int, error) {
 	return pkg.NormalizeLimit(n), nil
 }
 
+// pageWindow 从全文按 startIndex 起截取 limit 个字符，返回本段内容与下一段起点。
+// 切点回退到最近的换行或句末，避免把 Markdown 结构切断；无剩余时 next 为 0。
+func pageWindow(content string, startIndex, limit int) (string, int) {
+	runes := []rune(content)
+	total := len(runes)
+	if startIndex < 0 {
+		startIndex = 0
+	}
+	if startIndex >= total {
+		return "", 0
+	}
+	end := min(startIndex+limit, total)
+	if end < total {
+		floor := max(startIndex+limit/2, startIndex)
+		cut := end
+		for i := end; i > floor; i-- {
+			if runes[i-1] == '\n' {
+				cut = i
+				break
+			}
+		}
+		end = cut
+	}
+	next := 0
+	if end < total {
+		next = end
+	}
+	return string(runes[startIndex:end]), next
+}
+
+// pageTitle 取 Markdown 首个一级标题作为页面标题，缺失时返回空串。
+func pageTitle(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "# ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "# "))
+		}
+	}
+	return ""
+}
+
+// formatFetch 组装 fetch 响应：url/title/content/total_length/next_start_index。
+func formatFetch(url, title, content string, totalLength, next int) string {
+	var sb strings.Builder
+	sb.WriteString("URL: ")
+	sb.WriteString(url)
+	if title != "" {
+		sb.WriteString("\nTitle: ")
+		sb.WriteString(title)
+	}
+	sb.WriteString("\nTotal length: ")
+	sb.WriteString(strconv.Itoa(totalLength))
+	if next > 0 {
+		sb.WriteString("\nNext start index: ")
+		sb.WriteString(strconv.Itoa(next))
+	}
+	sb.WriteString("\n\n")
+	sb.WriteString(content)
+	return sb.String()
+}
+
 func fetchHandler(ctx context.Context, req *mcp.CallToolRequest, args FetchArgs) (*mcp.CallToolResult, any, error) {
 	if strings.TrimSpace(args.URL) == "" {
 		return &mcp.CallToolResult{
@@ -172,7 +233,7 @@ func fetchHandler(ctx context.Context, req *mcp.CallToolRequest, args FetchArgs)
 	}
 
 	client := pkg.SharedClient
-	fetched := pkg.FetchAll(ctx, client, []string{args.URL}, []int{limit})
+	fetched := pkg.FetchAll(ctx, client, []string{args.URL}, []int{0})
 
 	if fetched[0].Err != nil {
 		return &mcp.CallToolResult{
@@ -181,13 +242,11 @@ func fetchHandler(ctx context.Context, req *mcp.CallToolRequest, args FetchArgs)
 		}, nil, nil
 	}
 
-	content := fetched[0].Content
-	// 语义定向：提供 query 时，保序重排到预算内最符合语义的内容
-	if args.Query != "" {
-		content = pkg.RerankByChars(content, args.Query, limit)
-	}
+	full := fetched[0].Content
+	content, next := pageWindow(full, args.StartIndex, limit)
+	text := formatFetch(args.URL, pageTitle(full), content, len([]rune(full)), next)
 
 	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: content}},
+		Content: []mcp.Content{&mcp.TextContent{Text: text}},
 	}, nil, nil
 }
