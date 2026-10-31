@@ -46,10 +46,3 @@ func Match(target string) Hook {
 	}
 	return HTMLHook{}
 }
-
-// FetchByHook 用匹配的 hook 抓取；返回命中的 hook（可能为 HTMLHook）。
-func FetchByHook(ctx context.Context, client *http.Client, target string, limit int) (string, Hook, error) {
-	h := Match(target)
-	out, err := h.Fetch(ctx, client, target, limit)
-	return out, h, err
-}

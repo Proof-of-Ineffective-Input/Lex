@@ -29,11 +29,6 @@ func Register(s Searcher) {
 	chain = append(chain, s)
 }
 
-// ClearRegistry 重置注册表（主要用于测试）
-func ClearRegistry() {
-	chain = nil
-}
-
 // Execute 依次尝试注册表中的 Searcher，首个成功返回非空结果的输出；若全部失败则返回最后一个错误。
 func Execute(ctx context.Context, client *http.Client, query string, maxResults int) ([]SearchResult, string, error) {
 	var lastErr error

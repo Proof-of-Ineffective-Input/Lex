@@ -14,10 +14,7 @@ import (
 	"lex/pkg"
 )
 
-const (
-	defaultFetchLimit    = 2000
-	highlightsFullBudget = 3000
-)
+const highlightsFullBudget = 3000
 
 // DDGSearcher 实现 Searcher 接口（DuckDuckGo Lite 兜底搜索）。
 type DDGSearcher struct{}
@@ -82,7 +79,7 @@ func (DDGSearcher) Search(ctx context.Context, client *http.Client, query string
 		urls[i] = r.URL
 	}
 
-	fetched := pkg.FetchAll(ctx, client, urls, []int{defaultFetchLimit})
+	fetched := pkg.FetchAll(ctx, client, urls, []int{pkg.DefaultFetchLimit})
 
 	analyses := make([]*pkg.PageAnalysis, len(results))
 	for i := range results {

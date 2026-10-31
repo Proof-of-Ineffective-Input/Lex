@@ -59,11 +59,6 @@ func (OfficeHook) Fetch(ctx context.Context, client *http.Client, target string,
 	return Truncate(mdText, limit), nil
 }
 
-// IsOfficeURL 判断 URL 是否指向支持直转的文档（file url hook）。
-func IsOfficeURL(target string) bool {
-	return officeExtFromURL(target) != ""
-}
-
 // officeExtFromURL 从 URL 路径提取文档扩展名（小写，含点）。
 func officeExtFromURL(target string) string {
 	p := target

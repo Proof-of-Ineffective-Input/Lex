@@ -54,13 +54,14 @@ Register in your MCP client config:
 ### `web_fetch`
 
 ```json
-{ "urls": ["https://example.com/article"], "char": "16000", "query": "benchmark comparison" }
+{ "url": "https://example.com/article", "char": "16000", "start_index": 0 }
 ```
 
-- `urls` — list of target URLs to fetch
-- `char` — per-URL character budget as a number (clamped to `[2000, 64000]`, rounded to nearest 1000) or the trigger word `full` to return the entire page without reranking
-- `query` — optional semantic focus; when provided, fetched content is re-ranked to keep the parts most relevant to this query, preserving structure and order (ignored when `char` is `full`)
-- URLs fetched concurrently; failed items are annotated individually without breaking the batch
+- `url` — single target URL to fetch
+- `char` — character budget for this one response as a number (clamped to `[2000, 64000]`, rounded to nearest 1000), default `2000`; it bounds a single window, never the total page length
+- `start_index` — 0-based character offset into the full page content, default `0`; pass the `next_start_index` from a previous response to continue reading a long page
+- To read several URLs at once, call this tool multiple times in parallel
+- Failed fetches are reported individually without breaking other calls
 
 ## How It Works
 

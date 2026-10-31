@@ -513,7 +513,6 @@ func runYtdlp(ctx context.Context, path, tmp, id string, m cookieMode) ytdlpOutc
 		subOK:       subOK,
 		commentOK:   commentOK,
 		poTokenMiss: hasPoTokenMiss(stderr.String()),
-		stderr:      stderr.String(),
 	}
 }
 

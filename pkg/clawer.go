@@ -15,7 +15,11 @@ import (
 	"lex/pkg/hook"
 )
 
-const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/[IP] Safari/537.36"
+// UA 共享 User-Agent，唯一来源为 hook.UA。
+const UA = hook.UA
+
+// DefaultFetchLimit 单次抓取的默认字符预算，唯一来源。
+const DefaultFetchLimit = 2000
 
 var (
 	fetchCache *expirable.LRU[string, string]

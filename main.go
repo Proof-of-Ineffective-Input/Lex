@@ -15,8 +15,6 @@ import (
 	"lex/pkg/search"
 )
 
-const defaultFetchLimit = 2000
-
 type SearchArgs struct {
 	Query      string `json:"query" jsonschema:"Natural language search query. Describe the ideal page rather than listing keywords — e.g. 'blog post comparing React and Vue rendering performance' instead of 'React vs Vue'."`
 	MaxResults int    `json:"max_results,omitempty" jsonschema:"Number of search results to return (default: 10). Clamped to [5, 50]."`
@@ -51,14 +49,6 @@ type FetchArgs struct {
 	StartIndex int     `json:"start_index,omitempty" jsonschema:"0-based character offset into the full page content (default: 0). Pass the next_start_index from a previous response to continue reading a long page."`
 }
 
-type searchResult struct {
-	Title      string
-	URL        string
-	Snippet    string
-	Highlights string
-	Score      float64
-}
-
 type toolSpec struct {
 	name string
 	desc string
@@ -90,7 +80,7 @@ func main() {
 		httpapi.Start()
 	}
 
-	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.10.0"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.10.1"}, nil)
 
 	for _, t := range tools {
 		t.reg(s, t.name, t.desc)
@@ -126,18 +116,8 @@ func searchHandler(ctx context.Context, req *mcp.CallToolRequest, args SearchArg
 }
 
 func formatSearchResults(results []search.SearchResult) *mcp.CallToolResult {
-	var sb strings.Builder
-	for i, r := range results {
-		if i > 0 {
-			sb.WriteString("\n\n---\n\n")
-		}
-		sb.WriteString(fmt.Sprintf("Title: %s\nURL: %s\nSnippet: %s", r.Title, r.URL, r.Snippet))
-		if r.Highlights != "" {
-			sb.WriteString(fmt.Sprintf("\nHighlights:\n%s", r.Highlights))
-		}
-	}
 	return &mcp.CallToolResult{
-		Content: []mcp.Content{&mcp.TextContent{Text: sb.String()}},
+		Content: []mcp.Content{&mcp.TextContent{Text: search.FormatResults(results)}},
 	}
 }
 
@@ -146,7 +126,7 @@ func formatSearchResults(results []search.SearchResult) *mcp.CallToolResult {
 func parseChar(s string) (int, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return pkg.NormalizeLimit(defaultFetchLimit), nil
+		return pkg.NormalizeLimit(pkg.DefaultFetchLimit), nil
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil {
