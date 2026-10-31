@@ -117,8 +117,8 @@ func NormalizeLimit(limit int) int {
 	if limit < 2000 {
 		limit = 2000
 	}
-	if limit > 64000 {
-		limit = 64000
+	if limit > 100000 {
+		limit = 100000
 	}
 	return ((limit + 500) / 1000) * 1000
 }

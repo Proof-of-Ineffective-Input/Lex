@@ -45,7 +45,7 @@ func (c *CharArg) UnmarshalJSON(data []byte) error {
 // 避免 array 型 schema 触发 Gemini function_declarations 校验失败。
 type FetchArgs struct {
 	URL        string  `json:"url" jsonschema:"URL to read."`
-	Char       CharArg `json:"char,omitempty" jsonschema:"Characters to return in this single window (default: 2000). Clamped to [2000, 64000] and rounded to nearest 1000. It bounds one response only, never the total length of the page."`
+	Char       CharArg `json:"char,omitempty" jsonschema:"Characters to return in this single window (default: 2000). Clamped to [2000, 100000] and rounded to nearest 1000. It bounds one response only, never the total length of the page."`
 	StartIndex int     `json:"start_index,omitempty" jsonschema:"0-based character offset into the full page content (default: 0). Pass the next_start_index from a previous response to continue reading a long page."`
 }
 
@@ -80,7 +80,7 @@ func main() {
 		httpapi.Start()
 	}
 
-	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.10.1"}, nil)
+	s := mcp.NewServer(&mcp.Implementation{Name: "Lex", Version: "0.11.0"}, nil)
 
 	for _, t := range tools {
 		t.reg(s, t.name, t.desc)
