@@ -104,7 +104,7 @@ func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, lim
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if exaText, err := ExaFetcher(ctx, client, target, limit); err == nil {
+			if exaText, err := ExaFetcher(ctx, client, target, fullBudget); err == nil {
 				exaTranscript = cleanTranscript(exaText)
 			}
 		}()
@@ -176,9 +176,11 @@ func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, lim
 	return sb.String(), nil
 }
 
+const fullBudget = 100000
+
 func splitBudget(limit, tLen, dLen int) (transcript, discussion int) {
 	if limit <= 0 {
-		return 0, 0
+		limit = fullBudget
 	}
 	if tLen <= 0 && dLen <= 0 {
 		return 0, 0
@@ -392,6 +394,8 @@ var defaultCookiesPath = func() string {
 
 const maxYTComments = 100
 
+const ytCommentsTimeout = 60 * time.Second
+
 type ytdlpOpts struct {
 	wantComments bool
 }
@@ -468,65 +472,97 @@ func ytdlpFetchOpts(ctx context.Context, id string, opts ytdlpOpts) (string, []y
 	}
 	defer os.RemoveAll(tmp)
 
-	o := runYtdlpOpts(ctx, path, tmp, id, cookieMode{}, opts)
-	if o.commentOK {
-		return "", o.comments, o.description, nil
-	}
+	raceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ytCommentsTimeout)
+	defer cancel()
 
-	var browsers []string
-	for _, b := range browserRetryOrder() {
-		if b != "" {
-			browsers = append(browsers, b)
+	var fast []cookieMode
+	for i, p := range browserRetryOrder() {
+		if p == "" {
+			continue
+		}
+		m := cookieMode{browser: p}
+		if i < 2 || p == "brave" {
+			fast = append(fast, m)
 		}
 	}
-	if len(browsers) > 0 {
-		raceCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		type raceRes struct {
-			browser string
-			out     ytdlpOutcome
-		}
-		ch := make(chan raceRes, len(browsers))
-		var wg sync.WaitGroup
-		for _, b := range browsers {
-			b := b
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				subTmp, err := os.MkdirTemp(tmp, "b-"+b+"-*")
-				if err != nil {
-					return
-				}
-				out := runYtdlpOpts(raceCtx, path, subTmp, id, cookieMode{browser: b}, opts)
-				ch <- raceRes{browser: b, out: out}
-			}()
-		}
-		go func() {
-			wg.Wait()
-			close(ch)
-		}()
-
-		for res := range ch {
-			if res.out.commentOK {
-				cancel()
-				saveLastBrowser(res.browser)
-				return "", res.out.comments, res.out.description, nil
-			}
-		}
+	var slow []cookieMode
+	fastSet := make(map[string]bool, len(fast))
+	for _, m := range fast {
+		fastSet[m.browser] = true
 	}
-
-	cache := defaultCookiesPath()
-	if cache != "" {
+	for _, p := range browserRetryOrder() {
+		if p == "" || fastSet[p] {
+			continue
+		}
+		slow = append(slow, cookieMode{browser: p})
+	}
+	if cache := defaultCookiesPath(); cache != "" {
 		if _, err := os.Stat(cache); err == nil {
-			o := runYtdlpOpts(ctx, path, tmp, id, cookieMode{cacheFile: cache}, opts)
-			if o.commentOK {
-				return "", o.comments, o.description, nil
-			}
+			slow = append(slow, cookieMode{cacheFile: cache})
+		}
+	}
+	slow = append(slow, cookieMode{})
+
+	var attempted []string
+
+	for _, batch := range [][]cookieMode{fast, slow} {
+		if len(batch) == 0 {
+			continue
+		}
+		if res, ok := raceYtdlp(raceCtx, tmp, path, id, opts, batch); ok {
+			cancel()
+			saveLastBrowser(res.browser)
+			return "", res.out.comments, res.out.description, nil
+		}
+		for _, m := range batch {
+			attempted = append(attempted, describeMode(m))
 		}
 	}
 
-	return "", nil, "", &dlErr{msg: dlErrNoSubs + "\nTried browser cookies " + strings.Join(browsers, "/") + ", cached cookies, and no cookies; all failed to fetch comments (login required or rate-limited).\nSet LEX_YT_BROWSER to specify a browser, e.g. LEX_YT_BROWSER=edge."}
+	return "", nil, "", &dlErr{msg: dlErrNoSubs + "\nTried " + strings.Join(attempted, "/") + "; all failed to fetch comments (login required or rate-limited) within " + ytCommentsTimeout.String() + ".\nSet LEX_YT_BROWSER to specify a browser, e.g. LEX_YT_BROWSER=edge."}
+}
+
+type ytdlpRaceRes struct {
+	browser string
+	out     ytdlpOutcome
+}
+
+func raceYtdlp(ctx context.Context, tmp, path, id string, opts ytdlpOpts, batch []cookieMode) (ytdlpRaceRes, bool) {
+	ch := make(chan ytdlpRaceRes, len(batch))
+	var wg sync.WaitGroup
+	for _, m := range batch {
+		m := m
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			subTmp, err := os.MkdirTemp(tmp, "m-*")
+			if err != nil {
+				return
+			}
+			out := runYtdlpOpts(ctx, path, subTmp, id, m, opts)
+			ch <- ytdlpRaceRes{browser: m.browser, out: out}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	for res := range ch {
+		if res.out.commentOK {
+			return res, true
+		}
+	}
+	return ytdlpRaceRes{}, false
+}
+
+func describeMode(m cookieMode) string {
+	if m.browser != "" {
+		return m.browser
+	}
+	if m.cacheFile != "" {
+		return "cached"
+	}
+	return "no-cookie"
 }
 
 // ytdlpOutcome 汇总一次 yt-dlp 调用（仅评论）的结果。

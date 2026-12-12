@@ -1,10 +1,12 @@
-# AGENT.md
+# AGENTS.md
+
+This file provides guidance to agents when working with code in this repository.
 
 ## Lex
 
-A Go-based MCP server providing a local-first Exa-like alternative (with Exa search support) and web scraping.
+A Go MCP server: a local-first Exa-like web search + fetch, with Exa as the primary remote engine and DDG as fallback.
 
-Unlike other search MCP servers that return only snippets and force a second `fetch` call, Lex embeds full-page content extraction directly into each search result via heuristic sentence re-ranking. No external API, no browser, no RAG pipeline.
+Core idea: search results embed full-page content via BM25 sentence re-ranking, so a separate fetch is usually unnecessary.
 
 ## Build
 
@@ -14,33 +16,19 @@ go build -ldflags="-s -w" -o lex.exe .
 
 ## Non-obvious facts
 
-- Module name: `lex` — import path uses this
-- Go version: `1.25.5` — very recent, ensure your environment matches
-- No linter config — no `.golangci.yml`, style follows Go conventions
-- Tests only live in `pkg/hook`, `pkg/rerank`, and `pkg/search` subpackages (`_test.go`); CI does not run tests
-- Core helpers live in [`pkg/`](pkg):
-  - [`pkg.UA`](pkg/clawer.go:18) — shared User-Agent constant
-  - [`pkg.ResolveDDGURL()`](pkg/clawer.go:89) — resolves DDG redirect links (`uddg=` decode, `//` protocol completion)
-  - [`pkg.NormalizeLimit()`](pkg/clawer.go:109) — clamps char limits to `[2000, 64000]`, rounds to nearest 1000
-  - [`pkg.FetchAll()`](pkg/clawer.go:135) — concurrent batch fetch: semaphore(8) + per-host limiter, order-preserving
-  - [`pkg.FetchSingle()`](pkg/clawer.go:165) — core fetch: LRU cache (1024 entries, 5-min TTL) → retry chain → charset decode → content-area extraction → HTML→Markdown
-  - [`pkg.fetchWithChain()`](pkg/clawer.go:185) — Exa-first retry chain: when the matched hook declares [`PreferRemote`](pkg/hook/registry.go:19) (generic HTML + PDF), try Exa MCP first under a 12s budget, fall back to the local hook on error/empty; specialized hooks (YouTube/X/non-PDF Office) stay local-first
-  - [`pkg.AnalyzePage()`](pkg/highlights.go:14) — page-level BM25 scoring for search result tiering (thin wrapper, impl in rerank)
-  - [`pkg.ExtractHighlightsFromAnalysis()`](pkg/highlights.go:23) — BM25 sentence re-ranking under a token budget (thin wrapper, impl in rerank)
-  - [`pkg.RerankByChars()`](pkg/highlights.go:32) — order-preserving semantic re-rank under a char budget for `web_fetch_exa` (thin wrapper, impl in rerank)
-- Subpackages:
-  - [`pkg/search`](pkg/search/search.go) — pluggable search engine chain via the [`Searcher`](pkg/search/search.go:20) interface. [`Execute()`](pkg/search/search.go:38) tries each in order, first non-empty wins. Registration in [`exa.go`](pkg/search/exa.go:261) `init()`: [`ExaSearcher`](pkg/search/exa.go:20) first (Exa MCP RPC), [`DDGSearcher`](pkg/search/ddg.go:23) fallback (DDG Lite). Single natural-language `query` drives both engines
-  - [`pkg/rerank`](pkg/rerank/rerank.go) — standalone BM25 sentence re-ranking engine, sunk out of `pkg` to avoid circular imports. Includes identifier expansion (snake_case/camelCase), stem matching, noise penalties, code-block preservation, garbled-text repair, token estimation
-  - [`pkg/hook`](pkg/hook/registry.go) — declarative hook registry for `FetchSingle`. [`Hook`](pkg/hook/registry.go:10) interface with `Match`/`Fetch`/`PreferRemote`; [`Register()`](pkg/hook/registry.go:36) appends, [`Match()`](pkg/hook/registry.go:41) returns first match else `HTMLHook` fallback. [`ExaFetcher`](pkg/hook/registry.go:24) is the injected remote callback (set by `search.init`), nil disables the remote leg. Concrete hooks:
-    - [`HTMLHook`](pkg/hook/html.go:35) — built-in fallback (`Match` always true, `PreferRemote` true): HTTP GET → charset decode → main-content extraction → HTML→Markdown
-    - [`OfficeHook`](pkg/hook/office.go:34) — `.pdf`/`.docx`/`.xlsx`/`.xls`/`.pptx` direct-to-Markdown via markitdown
-    - [`YTHook`](pkg/hook/ytb.go) — YouTube bypass: oEmbed for basic metadata (zero deps), yt-dlp for transcripts and comments (degrades to metadata + hint on failure)
-- MCP tool names: [`web_search_exa`](main.go:60) / [`web_fetch_exa`](main.go:67) — the `_exa` suffix matches names most models were trained on, and Exa is the primary engine anyway
-- Tool registration: declarative registry [`tools`](main.go:46) — adding a tool is one more `toolSpec` entry; schemas are inferred by the SDK from jsonschema tags
-- Tool args:
-  - [`SearchArgs`](main.go:21) — `query` (natural language) + `max_results` clamped to `[5, 50]`, default 10
-  - [`FetchArgs`](main.go:27) — `urls` list + `char` (string|int: `"full"` → no truncation/no rerank, else number clamped to `[2000, 64000]`) + optional `query` for semantic re-ranking
-- Search tiering: fetch all → BM25 page-score sort → top half (rounded up) gets full 3000-token budget, bottom half gets half (1500)
-- Concurrency: semaphore `sem(8)` governs parallel fetches; per-host limiter caps each host at 2 concurrent
-- Search cache: in-memory 30-min TTL keyed by query ([`searchCache`](main.go:64))
-- CI cross-compiles: GitHub Actions builds Windows/Linux/macOS (amd64+arm64) with `-ldflags="-s -w"`
+- Module name `lex`; Go `1.25.5`.
+- No linter config. Tests exist only in `pkg/hook` (4 files) and `pkg/rerank` (1). **`pkg/search` has no tests**, and CI runs no tests.
+- MCP tools: `web_search_exa` / `web_fetch_exa` (`main.go:38,45`). Registry is the `tools []toolSpec` slice (`main.go:36`); schemas inferred from jsonschema tags.
+- `FetchArgs` (`main.go:24`) takes a **single `url`**, not an array — arrays break Gemini's `function_declarations` validation. Multi-URL is expected to come from the model issuing parallel tool calls.
+  - `char` is a **per-window** size (`main.go:26`), clamped `[2000, 100000]` by `pkg.NormalizeLimit` (`pkg/clawer.go:113`), rounded to nearest 1000. It bounds one response only.
+  - Long pages paginate via `start_index` + `pageWindow` (`main.go:111`); the response carries `next_start_index` (0 = done). There is **no** `query` rerank and **no** `"full"` sentinel anymore.
+- `SearchArgs` (`main.go:17`): `query` + `max_results` clamped `[5, 50]` (default 10).
+- Hook system (`pkg/hook/registry.go`): `Match`/`Fetch`/`PreferRemote`; `Match()` returns first registered hit else `HTMLHook{}` fallback (not registered). `ExaFetcher` var is injected by `search.init` (`pkg/search/exa.go:253`); nil disables the remote leg.
+  - Registered hooks: `YTHook` (`ytb.go`), `XHook` (`x.go`, FxTwitter API), `OfficeHook` (`office.go`), `HNHook` (`hn.go`, Hacker News comment tree).
+  - `PreferRemote` gates the Exa-first chain (`pkg/clawer.go:192`): only HTML + PDF prefer remote (12s budget, fall back local); YT/X/non-PDF Office stay local-first.
+- `YTHook` (`pkg/hook/ytb.go`): transcripts come **entirely from Exa** (yt-dlp caption paths were dropped due to PO-token gating); yt-dlp fetches **comments only** (100 cap, 60s budget, batched browser-cookie race). Worst-case yt-dlp timeout does not block the transcript.
+- `pkg/httpapi` (`server.go`): optional Exa-compatible HTTP `/search` endpoint behind `--exa-api` (`main.go:54`) for Kelivo. Ports probe from `8931`; writes `lex-http-port` under `os.UserCacheDir()`. Shares the 30-min search cache with the MCP path.
+- Search engine chain: `Searcher` interface (`pkg/search/search.go:20`), `Execute` tries in order (first non-empty wins). `init` in `pkg/search/exa.go` registers `ExaSearcher` then `DDGSearcher`.
+- Concurrency: `sem(8)` in `FetchAll` (`pkg/clawer.go:142`) + per-host limiter (2). Fetch cache is URL-keyed, 5-min TTL, limit-agnostic (truncated on read).
+- Search tiering: BM25 page-score sort → top half gets full 3000-token budget, bottom half 1500.
+- CI cross-compiles Windows/Linux/macOS (amd64+arm64) with `-ldflags="-s -w"`.
