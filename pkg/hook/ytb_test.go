@@ -31,25 +31,6 @@ func TestExtractVideoID(t *testing.T) {
 	}
 }
 
-func TestHasPoTokenMiss(t *testing.T) {
-	cases := []struct {
-		name   string
-		stderr string
-		want   bool
-	}{
-		{"po token warning", "WARNING: [youtube] UKJkj4mTeAU: There are missing subtitles languages because a PO token was not provided.", true},
-		{"po token lowercase", "missing subtitles languages because a po token was not provided.", true},
-		{"no subtitles only", "WARNING: [youtube] There are no subtitles for the requested languages", false},
-		{"empty", "", false},
-		{"unrelated error", "ERROR: Unsupported URL", false},
-	}
-	for _, c := range cases {
-		if got := hasPoTokenMiss(c.stderr); got != c.want {
-			t.Errorf("hasPoTokenMiss(%q) = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
 func TestParseSRT(t *testing.T) {
 	srt := `1
 00:00:00,000 --> 00:00:02,000
@@ -122,8 +103,8 @@ func TestSplitBudget(t *testing.T) {
 		wantT, wantD      int
 	}{
 		{0, 2000, 1000, 0, 0},
-		{3000, 2000, 1000, 2010, 990}, // 66.666% -> 67% of 3000 = 2010
-		{3000, 1000, 2000, 990, 2010}, // 33.333% -> 33% of 3000 = 990
+		{3000, 2000, 1000, 2010, 990},  // 66.666% -> 67% of 3000 = 2010
+		{3000, 1000, 2000, 990, 2010},  // 33.333% -> 33% of 3000 = 990
 		{3000, 1000, 1000, 1500, 1500}, // 50%
 		{3000, 0, 1000, 0, 3000},       // partial fetch: no transcript
 		{3000, 2000, 0, 3000, 0},       // partial fetch: no discussion
@@ -286,5 +267,55 @@ func TestReadCommentsMissing(t *testing.T) {
 	dir := t.TempDir()
 	if _, _, ok := readComments(dir, "abc"); ok {
 		t.Error("readComments should fail when info.json missing")
+	}
+}
+
+func TestExtractExaTranscriptWithHeader(t *testing.T) {
+	raw := `# HNOW: Ryan Bridge TODAY
+URL: https://www.youtube.com/watch?v=x
+Published: 2026-12-09
+Author: nzherald.co.nz
+
+# HNOW: Ryan Bridge TODAY
+
+- Channel: nzherald.co.nz
+- Duration: 3:02:23
+
+## Description
+
+Join Ryan Bridge today for the news.
+
+## Transcript
+
+Good morning it is Thursday. Today we discuss the OCR.
+`
+	got := extractExaTranscript(raw)
+	if strings.Contains(got, "Description") || strings.Contains(got, "Channel:") || strings.Contains(got, "https://") {
+		t.Errorf("header noise leaked into transcript: %q", got)
+	}
+	if !strings.Contains(got, "Good morning it is Thursday") {
+		t.Errorf("transcript body missing, got: %q", got)
+	}
+}
+
+func TestExtractExaTranscriptNoHeader(t *testing.T) {
+	raw := "first spoken line\nsecond spoken line\n"
+	got := extractExaTranscript(raw)
+	if got != "first spoken line\nsecond spoken line" {
+		t.Errorf("extractExaTranscript = %q", got)
+	}
+}
+
+func TestExtractExaTranscriptMetaOnly(t *testing.T) {
+	raw := `# Title
+URL: https://www.youtube.com/watch?v=x
+Author: someone
+
+## Description
+
+Only a description, no transcript here.
+`
+	if got := extractExaTranscript(raw); got != "" {
+		t.Errorf("meta-only page should yield empty transcript, got: %q", got)
 	}
 }

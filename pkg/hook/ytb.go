@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -72,7 +71,7 @@ func (YTHook) Match(target string) bool {
 	return videoIDRe.MatchString(target)
 }
 
-// Fetch 实现 Hook。
+// Fetch 实现 Hook。字幕完全由 Exa 提供；yt-dlp 仅抓评论区。
 func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, limit int) (string, error) {
 	id := ExtractVideoID(target)
 	if id == "" {
@@ -87,7 +86,6 @@ func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, lim
 		exaTranscript string
 		comments      []ytdlpComment
 		description   string
-		ytTranscript  string
 		ytErr         error
 	)
 
@@ -103,29 +101,19 @@ func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, lim
 	}()
 
 	if ExaFetcher != nil {
-		wg.Add(2)
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			if exaText, err := ExaFetcher(ctx, client, target, limit); err == nil {
 				exaTranscript = cleanTranscript(exaText)
 			}
 		}()
-		go func() {
-			defer wg.Done()
-			// Exa 负责字幕，yt-dlp 仅抓评论区
-			_, comments, description, ytErr = ytdlpFetchOpts(ctx, id, ytdlpOpts{wantComments: true})
-		}()
-	} else {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ytTranscript, comments, description, ytErr = ytdlpFetchOpts(ctx, id, ytdlpOpts{
-				wantSubs:     true,
-				wantComments: true,
-				subLangs:     "en.*,zh.*,all",
-			})
-		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, comments, description, ytErr = ytdlpFetchOpts(ctx, id, ytdlpOpts{wantComments: true})
+	}()
 	wg.Wait()
 
 	if metaErr != nil {
@@ -152,21 +140,6 @@ func (YTHook) Fetch(ctx context.Context, client *http.Client, target string, lim
 	sb.WriteString(fmt.Sprintf("URL: %s\n", target))
 
 	transcript := exaTranscript
-	if transcript == "" {
-		transcript = ytTranscript
-	}
-	if transcript == "" && ExaFetcher != nil {
-		// Exa 未获取到字幕，回落到 yt-dlp 仅抓字幕（按标题语言优先）
-		subLangs := chooseSubLangs(meta.Title)
-		if t, _, desc, err := ytdlpFetchOpts(ctx, id, ytdlpOpts{wantSubs: true, subLangs: subLangs}); err == nil && t != "" {
-			transcript = t
-			if description == "" {
-				description = desc
-			}
-		} else if ytErr == nil {
-			ytErr = err
-		}
-	}
 
 	if ytErr != nil && transcript == "" && len(comments) == 0 {
 		sb.WriteString("\n\n---\n")
@@ -306,10 +279,7 @@ Please install and configure yt-dlp to enable full functionality:
   - Install: https://github.com/yt-dlp/yt-dlp/releases (or pip install yt-dlp)
   - For member/age-restricted videos, configure browser cookies (yt-dlp --cookies-from-browser <browser>)`
 
-const dlErrNoSubs = "[yt-dlp] Failed to fetch subtitles and comments (no subtitles, login required, or rate-limited); returning metadata only."
-
-// dlErrPoToken 指示 YouTube 要求 PO Token 且 web_embedded 也未返回字幕。
-const dlErrPoToken = "[yt-dlp] YouTube requires a PO Token (Proof of Origin Token) to serve subtitles for this video, and the web_embedded client also returned no subtitles.\nRecommended: upgrade yt-dlp to the latest version, or install a PO Token Provider plugin (https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide)."
+const dlErrNoSubs = "[yt-dlp] Failed to fetch comments (login required or rate-limited); returning metadata only."
 
 var supportedBrowsers = []string{
 	"edge", "chrome", "chromium", "firefox", "brave", "opera", "vivaldi", "whale", "safari",
@@ -423,40 +393,67 @@ var defaultCookiesPath = func() string {
 const maxYTComments = 100
 
 type ytdlpOpts struct {
-	wantSubs     bool
 	wantComments bool
-	subLangs     string
-}
-
-func (o ytdlpOpts) satisfied(out ytdlpOutcome) bool {
-	if o.wantSubs && out.subOK {
-		return true
-	}
-	if o.wantComments && out.commentOK {
-		return true
-	}
-	return false
-}
-
-func chooseSubLangs(title string) string {
-	for _, r := range title {
-		if unicode.Is(unicode.Han, r) {
-			return "zh.*,zh-Hans,zh-Hant,en.*,all"
-		}
-	}
-	return "en.*,zh.*,all"
 }
 
 func cleanTranscript(raw string) string {
-	return parseSRT(raw)
+	return extractExaTranscript(raw)
 }
 
-func ytdlpFetch(ctx context.Context, id string) (string, []ytdlpComment, string, error) {
-	return ytdlpFetchOpts(ctx, id, ytdlpOpts{
-		wantSubs:     true,
-		wantComments: true,
-		subLangs:     "en.*,zh.*,all",
-	})
+var (
+	transcriptHeaderRe = regexp.MustCompile(`(?im)^#{1,6}\s*transcript\s*$`)
+	exaMetaLineRe      = regexp.MustCompile(`(?i)^(url|published|author|channel|duration|views?|title):`)
+	urlLineRe          = regexp.MustCompile(`https?://\S+`)
+)
+
+// extractExaTranscript 从 Exa 的 YouTube markdown 中抽出纯口播文字。
+// Exa 返回结构形如：标题/URL/Published/Author → 重复标题 → "- Channel:" 列表 →
+// "## Description" + 描述 → "## Transcript" → 正文。
+// 策略：优先取 "## Transcript" 之后的正文；无该标记时逐行剥离头部元数据块，
+// 若整块都是头部噪声（无可保留正文）则返回空，交由上层打印"无字幕"提示。
+func extractExaTranscript(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	if loc := transcriptHeaderRe.FindStringIndex(raw); loc != nil {
+		return normalizeTranscriptBody(raw[loc[1]:])
+	}
+
+	var body []string
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "# "):
+			continue
+		case strings.HasPrefix(t, "## Description"):
+			return ""
+		case exaMetaLineRe.MatchString(t):
+			continue
+		case strings.HasPrefix(t, "- "):
+			continue
+		}
+		body = append(body, t)
+	}
+	return normalizeTranscriptBody(strings.Join(body, "\n"))
+}
+
+// normalizeTranscriptBody 清掉正文中残留的链接、广告与空白行，合并为单段密集文本。
+func normalizeTranscriptBody(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "## ") || strings.HasPrefix(t, "# ") {
+			continue
+		}
+		t = strings.TrimSpace(urlLineRe.ReplaceAllString(t, ""))
+		if t == "" {
+			continue
+		}
+		out = append(out, t)
+	}
+	return strings.Join(out, "\n")
 }
 
 func ytdlpFetchOpts(ctx context.Context, id string, opts ytdlpOpts) (string, []ytdlpComment, string, error) {
@@ -471,15 +468,11 @@ func ytdlpFetchOpts(ctx context.Context, id string, opts ytdlpOpts) (string, []y
 	}
 	defer os.RemoveAll(tmp)
 
-	// 第零层：web_embedded 无 cookie 快路径。
-	poTokenMiss := false
 	o := runYtdlpOpts(ctx, path, tmp, id, cookieMode{}, opts)
-	if opts.satisfied(o) {
-		return o.transcript, o.comments, o.description, nil
+	if o.commentOK {
+		return "", o.comments, o.description, nil
 	}
-	poTokenMiss = o.poTokenMiss
 
-	// 第一层：并行异步先到先得法（Race）直抓所有候选浏览器。
 	var browsers []string
 	for _, b := range browserRetryOrder() {
 		if b != "" {
@@ -515,87 +508,32 @@ func ytdlpFetchOpts(ctx context.Context, id string, opts ytdlpOpts) (string, []y
 		}()
 
 		for res := range ch {
-			if opts.satisfied(res.out) {
+			if res.out.commentOK {
 				cancel()
 				saveLastBrowser(res.browser)
-				return res.out.transcript, res.out.comments, res.out.description, nil
+				return "", res.out.comments, res.out.description, nil
 			}
-			poTokenMiss = poTokenMiss || res.out.poTokenMiss
 		}
 	}
 
-	// 第二层：静态缓存兜底。
 	cache := defaultCookiesPath()
 	if cache != "" {
 		if _, err := os.Stat(cache); err == nil {
 			o := runYtdlpOpts(ctx, path, tmp, id, cookieMode{cacheFile: cache}, opts)
-			if opts.satisfied(o) {
-				return o.transcript, o.comments, o.description, nil
+			if o.commentOK {
+				return "", o.comments, o.description, nil
 			}
-			poTokenMiss = poTokenMiss || o.poTokenMiss
 		}
 	}
 
-	if poTokenMiss {
-		return "", nil, "", &dlErr{msg: dlErrPoToken}
-	}
-	return "", nil, "", &dlErr{msg: dlErrNoSubs + "\nTried browser cookies " + strings.Join(browsers, "/") + ", cached cookies, and no cookies; all failed (no subtitles, login required, or rate-limited).\nSet LEX_YT_BROWSER to specify a browser, e.g. LEX_YT_BROWSER=edge."}
+	return "", nil, "", &dlErr{msg: dlErrNoSubs + "\nTried browser cookies " + strings.Join(browsers, "/") + ", cached cookies, and no cookies; all failed to fetch comments (login required or rate-limited).\nSet LEX_YT_BROWSER to specify a browser, e.g. LEX_YT_BROWSER=edge."}
 }
 
-// probeCookies 探测 yt-dlp 能否从浏览器导出 cookies 并写入缓存文件。
-// 用一个不存在的占位符视频跳过一切下载，只触发 cookie 导出逻辑。
-// 关键：yt-dlp 导出 cookie 成功时会向 stderr 打印 "Extracted N cookies from <browser>"，
-// 即使后续因占位符视频报 "Video unavailable"（退出码非 0），导出仍已成功。
-// 因此不能只看退出码，必须解析 stderr。
-func probeCookies(ctx context.Context, path, browser, cacheFile string) bool {
-	if cacheFile == "" {
-		return false
-	}
-	args := []string{
-		"--cookies-from-browser", browser,
-		"--cookies", cacheFile,
-		"--skip-download",
-		"--no-progress", "--no-warnings",
-		"https://www.youtube.com/watch?v=__lex_cookie_probe__",
-	}
-	cmd := exec.CommandContext(ctx, path, args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	cmd.Stdout = io.Discard
-	_ = cmd.Run()
-	s := stderr.String()
-	// 解析 "Extracted N cookies from <browser>" 确认导出成功。
-	probeRe := regexp.MustCompile(`Extracted\s+\d+\s+cookies?\s+from\s+` + regexp.QuoteMeta(browser))
-	return probeRe.MatchString(s)
-}
-
-// ytdlpOutcome 汇总一次 yt-dlp 调用的字幕/评论结果与诊断信息。
+// ytdlpOutcome 汇总一次 yt-dlp 调用（仅评论）的结果。
 type ytdlpOutcome struct {
-	transcript  string
 	comments    []ytdlpComment
 	description string
-	subOK       bool
 	commentOK   bool
-	poTokenMiss bool
-	stderr      string
-}
-
-// hasPoTokenMiss 检测 yt-dlp stderr 中是否出现 PO Token 缺失的 WARNING。
-func hasPoTokenMiss(stderr string) bool {
-	return strings.Contains(strings.ToLower(stderr), "po token")
-}
-
-// runYtdlp 用一次 yt-dlp 调用同时抓取字幕、评论与描述。
-// 用 --write-info-json（非 simulate）替代 --dump-single-json（simulate），
-// 使评论/描述写入 .info.json 文件的同时字幕也能落盘，避免功能冲突。
-// 固定使用 web_embedded 客户端：字幕无需 PO Token，且支持 cookies。
-// 不传 --no-warnings，以保留 PO Token 缺失的 WARNING 供诊断。
-func runYtdlp(ctx context.Context, path, tmp, id string, m cookieMode) ytdlpOutcome {
-	return runYtdlpOpts(ctx, path, tmp, id, m, ytdlpOpts{
-		wantSubs:     true,
-		wantComments: true,
-		subLangs:     "en.*,zh.*,all",
-	})
 }
 
 func runYtdlpOpts(ctx context.Context, path, tmp, id string, m cookieMode, opts ytdlpOpts) ytdlpOutcome {
@@ -611,35 +549,18 @@ func runYtdlpOpts(ctx context.Context, path, tmp, id string, m cookieMode, opts 
 		args = append(args, "--write-comments")
 		extractorArgs += fmt.Sprintf(";max_comments=%d,all,%d,0", maxYTComments, maxYTComments)
 	}
-	if opts.wantSubs {
-		subLangs := opts.subLangs
-		if subLangs == "" {
-			subLangs = "en.*,zh.*,all"
-		}
-		args = append(args, "--write-subs", "--write-auto-sub", "--sub-langs", subLangs, "--convert-subs", "srt")
-	}
 	args = append(args, "--extractor-args", extractorArgs)
 	args = append(args, m.args()...)
 	args = append(args, "https://www.youtube.com/watch?v="+id)
 	cmd := exec.CommandContext(ctx, path, args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
 	cmd.Stdout = io.Discard
 	_ = cmd.Run()
 
-	var transcript string
-	var subOK bool
-	if opts.wantSubs {
-		transcript, subOK = readTranscript(tmp)
-	}
 	comments, description, commentOK := readComments(tmp, id)
 	return ytdlpOutcome{
-		transcript:  transcript,
 		comments:    comments,
 		description: description,
-		subOK:       subOK,
 		commentOK:   commentOK,
-		poTokenMiss: hasPoTokenMiss(stderr.String()),
 	}
 }
 

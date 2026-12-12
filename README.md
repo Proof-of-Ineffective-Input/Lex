@@ -40,7 +40,7 @@ Register in your MCP client config:
 }
 ```
 
-### `web_search`
+### `web_search_exa`
 
 ```json
 { "query": "Go 1.24 Swiss Table map performance", "max_results": 10 }
@@ -51,7 +51,7 @@ Register in your MCP client config:
 - Returns `Title` / `URL` / `Snippet` / `Highlights` in markdown
 - Fetches all pages concurrently → BM25 page scoring → top half gets full highlight budget (3000 tokens), bottom half gets half
 
-### `web_fetch`
+### `web_fetch_exa`
 
 ```json
 { "url": "https://example.com/article", "char": "16000", "start_index": 0 }

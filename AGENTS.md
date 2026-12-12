@@ -27,7 +27,7 @@ go build -ldflags="-s -w" -o lex.exe .
   - [`pkg.fetchWithChain()`](pkg/clawer.go:185) — Exa-first retry chain: when the matched hook declares [`PreferRemote`](pkg/hook/registry.go:19) (generic HTML + PDF), try Exa MCP first under a 12s budget, fall back to the local hook on error/empty; specialized hooks (YouTube/X/non-PDF Office) stay local-first
   - [`pkg.AnalyzePage()`](pkg/highlights.go:14) — page-level BM25 scoring for search result tiering (thin wrapper, impl in rerank)
   - [`pkg.ExtractHighlightsFromAnalysis()`](pkg/highlights.go:23) — BM25 sentence re-ranking under a token budget (thin wrapper, impl in rerank)
-  - [`pkg.RerankByChars()`](pkg/highlights.go:32) — order-preserving semantic re-rank under a char budget for `web_fetch` (thin wrapper, impl in rerank)
+  - [`pkg.RerankByChars()`](pkg/highlights.go:32) — order-preserving semantic re-rank under a char budget for `web_fetch_exa` (thin wrapper, impl in rerank)
 - Subpackages:
   - [`pkg/search`](pkg/search/search.go) — pluggable search engine chain via the [`Searcher`](pkg/search/search.go:20) interface. [`Execute()`](pkg/search/search.go:38) tries each in order, first non-empty wins. Registration in [`exa.go`](pkg/search/exa.go:261) `init()`: [`ExaSearcher`](pkg/search/exa.go:20) first (Exa MCP RPC), [`DDGSearcher`](pkg/search/ddg.go:23) fallback (DDG Lite). Single natural-language `query` drives both engines
   - [`pkg/rerank`](pkg/rerank/rerank.go) — standalone BM25 sentence re-ranking engine, sunk out of `pkg` to avoid circular imports. Includes identifier expansion (snake_case/camelCase), stem matching, noise penalties, code-block preservation, garbled-text repair, token estimation
@@ -35,7 +35,7 @@ go build -ldflags="-s -w" -o lex.exe .
     - [`HTMLHook`](pkg/hook/html.go:35) — built-in fallback (`Match` always true, `PreferRemote` true): HTTP GET → charset decode → main-content extraction → HTML→Markdown
     - [`OfficeHook`](pkg/hook/office.go:34) — `.pdf`/`.docx`/`.xlsx`/`.xls`/`.pptx` direct-to-Markdown via markitdown
     - [`YTHook`](pkg/hook/ytb.go) — YouTube bypass: oEmbed for basic metadata (zero deps), yt-dlp for transcripts and comments (degrades to metadata + hint on failure)
-- MCP tool names: [`web_search`](main.go:48) / [`web_fetch`](main.go:55) — generic names to maximize model willingness to call them
+- MCP tool names: [`web_search_exa`](main.go:60) / [`web_fetch_exa`](main.go:67) — the `_exa` suffix matches names most models were trained on, and Exa is the primary engine anyway
 - Tool registration: declarative registry [`tools`](main.go:46) — adding a tool is one more `toolSpec` entry; schemas are inferred by the SDK from jsonschema tags
 - Tool args:
   - [`SearchArgs`](main.go:21) — `query` (natural language) + `max_results` clamped to `[5, 50]`, default 10
